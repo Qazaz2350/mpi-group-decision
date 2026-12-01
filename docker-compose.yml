@@ -17,6 +17,7 @@ services:
       - CONFIG_PATH=/config/config.yml
       - MONGO_URL=mongodb://mongo:27017
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-flash-lite-latest}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
     depends_on:
       - mongo
