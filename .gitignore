@@ -1,0 +1,16 @@
+# Secrets - never commit
+.env
+
+# Dependencies / build output
+node_modules/
+frontend/node_modules/
+frontend/build/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

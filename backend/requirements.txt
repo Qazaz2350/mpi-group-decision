@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+pyyaml
+pydantic
+httpx
+pymongo

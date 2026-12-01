@@ -1,0 +1,16 @@
+# Experiment condition. Pick ONE:
+#   3_humans        -> 3 humans
+#   2_humans_1_ai   -> 2 humans + 1 AI agent
+#   1_human_2_ais   -> 1 human + 2 AI agents
+condition: "2_humans_1_ai"
+
+# Optional: instead of `condition`, list the 3 participant types explicitly.
+# (Labels A/B/C are still assigned randomly so the AI is not always the same letter.)
+# participants:
+#   - type: human
+#   - type: human
+#   - type: ai
+
+chat_round_seconds: 60
+vote_round_seconds: 30
+total_rounds: 2
