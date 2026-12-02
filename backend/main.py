@@ -140,6 +140,8 @@ def ai_labels():
 # ---------------------------------------------------------------- LLM
 
 _working_model: dict = {}
+# One Gemini call at a time: two AIs calling at once hit the free tier's per-minute limit (429).
+_llm_lock = asyncio.Lock()
 _llm_status: dict = {"last_ok": None, "last_error": None}
 
 
@@ -179,16 +181,22 @@ def _gemini(model, key, system_prompt, user_prompt, max_tokens):
     return text, r.status_code
 
 
-def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 150) -> str:
-    """Blocking LLM call (run via asyncio.to_thread). Returns '' on failure."""
+def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 150, budget: float = 15.0) -> str:
+    """Blocking LLM call (run via asyncio.to_thread). Returns '' on failure.
+    `budget` = max seconds for all retries together, so a reply never arrives after its round."""
+    started = time.time()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     try:
         if gemini_key:
             # 503 "high demand" / 429 / 500 are temporary: retry once, then try the next model.
             # 400/404 (model unknown or retired): try the next model directly.
+            status = None
             for model in gemini_models():
                 for attempt in range(2):
+                    if time.time() - started > budget:
+                        log.warning("LLM time budget (%.0fs) used up, using fallback", budget)
+                        return ""
                     text, status = _gemini(model, gemini_key, system_prompt, user_prompt, max_tokens)
                     if text:
                         if _working_model.get("gemini") != model:
@@ -324,13 +332,18 @@ async def ai_send_message(label: str):
         prompt = (f"Chat log:\n{transcript(rnd)}\n\n"
                   f"Round {rnd} of {total_rounds()}. {stage}{already}\n\n{task}\n\n"
                   f"Now write your next chat message as {label} (1-2 short sentences).")
-        text = await asyncio.to_thread(call_llm, persona(label), prompt)
+        async with _llm_lock:
+            if not (state["session_id"] == sid and state["phase"] == "chat" and state["round"] == rnd):
+                return
+            text = await asyncio.to_thread(call_llm, persona(label), prompt)
         text = re.sub(rf"^\s*{re.escape(label)}\s*:\s*", "", text).strip().strip('"')
         if not text:
             text = fallback_reply(label)
         # Session or phase may have changed while waiting for the LLM.
         if state["session_id"] == sid and state["phase"] == "chat" and state["round"] == rnd:
             add_message(label, text[:400])
+        else:
+            log.info("%s's reply arrived after the round ended and was dropped", label)
     finally:
         state["ai_busy"].discard(label)
 
@@ -340,7 +353,8 @@ async def ai_cast_vote(label: str, rnd: int):
     prompt = (f"Chat so far:\n{transcript(rnd)}\n\n"
               f"Voting time (round {rnd}). Based on the discussion, who do you vote for as "
               f"Decision Maker? Answer with exactly one of: Player A, Player B, Player C.")
-    answer = await asyncio.to_thread(call_llm, persona(label), prompt, 20)
+    async with _llm_lock:
+        answer = await asyncio.to_thread(call_llm, persona(label), prompt, 20, 8.0)
     m = re.search(r"Player\s*([ABC])", answer or "", re.I)
     choice = f"Player {m.group(1).upper()}" if m else None
     if not choice:
@@ -380,7 +394,15 @@ def schedule_ai_replies(sender: str):
         if random.random() < prob:
             due = now + random.uniform(*AI_TYPING_DELAY)
             # Keep the earlier of an existing plan and the new one.
-            state["ai_pending"][label] = min(due, state["ai_pending"].get(label, due))
+            state["ai_pending"][label] = spaced(label, min(due, state["ai_pending"].get(label, due)))
+
+
+def spaced(label: str, due: float, gap: float = 4.0) -> float:
+    """Push a reply time back so two AIs never answer within `gap` seconds of each other."""
+    for other, t in state["ai_pending"].items():
+        if other != label and abs(t - due) < gap:
+            due = t + gap
+    return due
 
 
 def needs_answer(label: str) -> bool:
@@ -400,7 +422,7 @@ def start_chat(now: float):
     state["ai_pending"] = {}
     # If nobody talks, the AI(s) open the conversation after a short pause.
     for label in ai_labels():
-        state["ai_pending"][label] = now + random.uniform(*AI_OPENER_AFTER) + random.uniform(0, 6)
+        state["ai_pending"][label] = spaced(label, now + random.uniform(*AI_OPENER_AFTER) + random.uniform(0, 6))
 
 
 def compute_winner():
