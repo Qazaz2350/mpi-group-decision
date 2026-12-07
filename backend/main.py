@@ -145,13 +145,22 @@ _llm_lock = asyncio.Lock()
 _llm_status: dict = {"last_ok": None, "last_error": None}
 
 
+# Models that just failed are skipped for a while, so the next reply doesn't waste
+# ~20 s retrying the same broken models (that delay made the 2nd AI's reply miss its round).
+_model_cooldown: dict = {}   # model -> time until which it is skipped
+COOLDOWN_BUSY = 60.0         # 429 quota / 503 busy / 500 / timeout
+COOLDOWN_GONE = 3600.0       # 400 / 404: model unknown or retired
+
+
 def gemini_models() -> list:
-    """Model to try in order: the last one that worked, GEMINI_MODEL, then backups."""
+    """Models to try in order: the last one that worked, GEMINI_MODEL, then backups.
+    Models in cooldown are left out; an empty list means 'use the fallback now'."""
     order = [_working_model.get("gemini"), os.getenv("GEMINI_MODEL", "").strip(),
-             "gemini-3.8-flash", "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
+             "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.8-flash", "gemini-2.5-flash"]
+    now = time.time()
     seen, out = set(), []
     for m in order:
-        if m and m not in seen:
+        if m and m not in seen and _model_cooldown.get(m, 0) <= now:
             seen.add(m)
             out.append(m)
     return out
@@ -168,7 +177,7 @@ def _gemini(model, key, system_prompt, user_prompt, max_tokens):
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": gen_cfg,
     }
-    r = httpx.post(url, params={"key": key}, json=payload, timeout=12.0)
+    r = httpx.post(url, params={"key": key}, json=payload, timeout=8.0)
     if r.status_code != 200:
         log.warning("Gemini error (%s) %s: %s", model, r.status_code, r.text[:300])
         _llm_status["last_error"] = f"{model}: HTTP {r.status_code}: {r.text[:300]}"
@@ -189,27 +198,30 @@ def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 150, budget
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     try:
         if gemini_key:
-            # 503 "high demand" / 429 / 500 are temporary: retry once, then try the next model.
-            # 400/404 (model unknown or retired): try the next model directly.
-            status = None
-            for model in gemini_models():
-                for attempt in range(2):
-                    if time.time() - started > budget:
-                        log.warning("LLM time budget (%.0fs) used up, using fallback", budget)
-                        return ""
+            # Try each usable model once. A model that fails is put in cooldown
+            # (60 s for 429/503/timeouts, 1 h for 404), so later calls skip it at once.
+            models = gemini_models()
+            if not models:
+                log.warning("All Gemini models are cooling down after errors, using fallback")
+                return ""
+            for model in models:
+                if time.time() - started > budget:
+                    log.warning("LLM time budget (%.0fs) used up, using fallback", budget)
+                    return ""
+                try:
                     text, status = _gemini(model, gemini_key, system_prompt, user_prompt, max_tokens)
-                    if text:
-                        if _working_model.get("gemini") != model:
-                            log.info("Gemini model in use: %s", model)
-                        _working_model["gemini"] = model
-                        _llm_status["last_ok"] = model
-                        return text
-                    if status in (429, 500, 503) and attempt == 0:
-                        time.sleep(1.5)
-                        continue
-                    break
+                except Exception as e:  # timeout / network error
+                    log.warning("Gemini (%s) request failed: %s", model, e)
+                    text, status = "", 0
+                if text:
+                    if _working_model.get("gemini") != model:
+                        log.info("Gemini model in use: %s", model)
+                    _working_model["gemini"] = model
+                    _llm_status["last_ok"] = model
+                    return text
                 if status in (401, 403):  # bad key / API not enabled: other models won't help
-                    break
+                    return ""
+                _model_cooldown[model] = time.time() + (COOLDOWN_GONE if status in (400, 404) else COOLDOWN_BUSY)
                 if _working_model.get("gemini") == model:
                     _working_model.pop("gemini")
             return ""
@@ -332,13 +344,17 @@ async def ai_send_message(label: str):
         prompt = (f"Chat log:\n{transcript(rnd)}\n\n"
                   f"Round {rnd} of {total_rounds()}. {stage}{already}\n\n{task}\n\n"
                   f"Now write your next chat message as {label} (1-2 short sentences).")
+        log.info("AI %s: writing a reply (round %s)", label, rnd)
         async with _llm_lock:
             if not (state["session_id"] == sid and state["phase"] == "chat" and state["round"] == rnd):
+                log.info("AI %s: round ended while waiting for its turn, reply skipped", label)
                 return
             text = await asyncio.to_thread(call_llm, persona(label), prompt)
         text = re.sub(rf"^\s*{re.escape(label)}\s*:\s*", "", text).strip().strip('"')
+        source = "gemini"
         if not text:
-            text = fallback_reply(label)
+            text, source = fallback_reply(label), "fallback"
+        log.info("AI %s: reply ready from %s", label, source)
         # Session or phase may have changed while waiting for the LLM.
         if state["session_id"] == sid and state["phase"] == "chat" and state["round"] == rnd:
             add_message(label, text[:400])
@@ -391,7 +407,9 @@ def schedule_ai_replies(sender: str):
         prob = AI_REPLY_PROB_TO_AI if sender_is_ai else AI_REPLY_PROB_TO_HUMAN
         if not sender_is_ai and needs_answer(label):
             prob = 1.0  # a question / mention / disagreement always gets an answer
-        if random.random() < prob:
+        if random.random() >= prob:
+            log.info("AI %s: chose not to answer %s (like a person who stays quiet)", label, sender)
+        else:
             due = now + random.uniform(*AI_TYPING_DELAY)
             # Keep the earlier of an existing plan and the new one.
             state["ai_pending"][label] = spaced(label, min(due, state["ai_pending"].get(label, due)))
